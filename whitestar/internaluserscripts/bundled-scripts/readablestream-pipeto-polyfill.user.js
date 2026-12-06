@@ -98,7 +98,15 @@
         releaseFn = null;
       }
       if (typeof releaseFn === "function") {
-        try { releaseFn.call(maybeReader); } catch (e) {}
+        try {
+          var released = releaseFn.call(maybeReader);
+          // The shim rejects instead of throwing when a read is still
+          // outstanding.  Swallow it: the pipe has already settled and the
+          // lock is dropped either way.
+          if (released && typeof released.then === "function") {
+            released.then(null, function () {});
+          }
+        } catch (e) {}
       }
     }
 

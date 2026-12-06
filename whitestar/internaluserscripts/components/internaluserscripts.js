@@ -28,6 +28,9 @@ InternalUserscriptsService.prototype = {
   classID: Components.ID("{d8b4bd27-b458-4417-8dfe-3b80bb6375bc}"),
   contractID: "@internaluserscripts.mozdev.org/service;1",
 
+  // Windows already injected, so the two triggers cannot double-inject.
+  _injected: null,
+
   QueryInterface: XPCOMUtils.generateQI([Ci.nsIObserver]),
 
   observe: function (subject, topic, data) {
@@ -37,9 +40,24 @@ InternalUserscriptsService.prototype = {
       this._shutdown();
     } else if (topic === "nsPref:changed" && data === PREF_ENABLED) {
       this._updateObserverState();
+    } else if (topic === "content-document-global-created") {
+      // Fires while a frame is still being constructed, before its parent can
+      // document.write() into it.  Only subframes need the early path;
+      // everything else goes through document-element-inserted as before.
+      if (this._isBlankFrame(subject)) {
+        this._inject(subject);
+      }
     } else if (topic === "document-element-inserted") {
       let win = subject && subject.defaultView;
       if (!win) {
+        return;
+      }
+      // A blank frame is normally filled in with document.write() by its
+      // parent straight after creation, and inline script in that written
+      // markup runs synchronously.  Dispatching would land after it, so the
+      // frame would get the polyfills too late to use them.  Inject now.
+      if (this._isBlankFrame(win)) {
+        this._inject(win);
         return;
       }
       let self = this;
@@ -51,6 +69,7 @@ InternalUserscriptsService.prototype = {
 
   _startup: function () {
     Services.obs.addObserver(this, "quit-application", false);
+    Services.obs.addObserver(this, "content-document-global-created", false);
     Services.prefs.addObserver(PREF_ENABLED, this, false);
     this._updateObserverState();
   },
@@ -63,9 +82,37 @@ InternalUserscriptsService.prototype = {
       Services.obs.removeObserver(this, "quit-application");
     } catch (e) {}
     try {
+      Services.obs.removeObserver(this, "content-document-global-created");
+    } catch (e) {}
+    try {
       Services.prefs.removeObserver(PREF_ENABLED, this);
     } catch (e) {}
     this._observingDocuments = false;
+  },
+
+  // True for the initial about:blank document of a subframe.  about:blank
+  // inherits the parent's principal, so injecting here is the same trust
+  // decision as injecting into the parent.
+  // Note: called from content-document-global-created, where win.document may
+  // not be set yet, so the document checks here are advisory only.  _inject()
+  // does the authoritative chrome/resource filtering.
+  _isBlankFrame: function (win) {
+    try {
+      let parentWin = win.parent;
+      if (!parentWin || parentWin === win) {
+        return false;
+      }
+      let doc = win.document;
+      if (doc) {
+        let uri = doc.documentURIObject;
+        if (uri && (uri.schemeIs("chrome") || uri.schemeIs("resource"))) {
+          return false;
+        }
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
   },
 
   _updateObserverState: function () {
@@ -76,10 +123,14 @@ InternalUserscriptsService.prototype = {
 
     if (enabled && !this._observingDocuments) {
       Services.obs.addObserver(this, "document-element-inserted", false);
+      Services.obs.addObserver(this, "content-document-global-created", false);
       this._observingDocuments = true;
     } else if (!enabled && this._observingDocuments) {
       try {
         Services.obs.removeObserver(this, "document-element-inserted");
+      } catch (e) {}
+      try {
+        Services.obs.removeObserver(this, "content-document-global-created");
       } catch (e) {}
       this._observingDocuments = false;
     }
@@ -92,6 +143,15 @@ InternalUserscriptsService.prototype = {
     if (!win) {
       return;
     }
+    if (!this._injected) {
+      this._injected = new WeakSet();
+    }
+    try {
+      if (this._injected.has(win)) {
+        return;
+      }
+      this._injected.add(win);
+    } catch (e) {}
     try {
       let doc = win.document;
       let uri = doc?.documentURIObject;
@@ -117,6 +177,18 @@ InternalUserscriptsService.prototype = {
 
     try {
       Services.scriptloader.loadSubScript(
+        "chrome://internaluserscripts/content/bundled-scripts/abortsignal-throwifaborted-polyfill.user.js",
+        contentWin,
+      );
+      if (contentWin.__internalUserscriptsAbortSignalThrowIfAbortedPolyfill) {
+        logPolyfill("AbortSignal.throwIfAborted", "bundled");
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    try {
+      Services.scriptloader.loadSubScript(
         "chrome://internaluserscripts/content/bundled-scripts/intl-displaynames-polyfill.user.js",
         contentWin,
       );
@@ -124,7 +196,7 @@ InternalUserscriptsService.prototype = {
         logPolyfill("Intl.DisplayNames", "bundled");
       }
     } catch (e) {
-      // ignore
+        // ignore
     }
 
     try {
@@ -224,6 +296,38 @@ InternalUserscriptsService.prototype = {
     } catch (e) {
       // ignore
     }
+
+    try {
+          Services.scriptloader.loadSubScript(
+            "chrome://internaluserscripts/content/bundled-scripts/blob-stream-polyfill.user.js",
+            contentWin,
+          );
+          if (contentWin.__internalUserscriptsBlobStreamPolyfill) {
+            logPolyfill("Blob.stream/arrayBuffer/text", "bundled");
+          }
+        } catch (e) {}
+
+    try {
+      Services.scriptloader.loadSubScript(
+        "chrome://internaluserscripts/content/bundled-scripts/responsestream-polyfill.user.js",
+        contentWin,
+      );
+      if (contentWin.__internalUserscriptsResponseStreamPolyfill) {
+        logPolyfill("Response stream body", "bundled");
+      }
+    } catch (e) {
+      // ignore
+    }
+
+        try {
+          Services.scriptloader.loadSubScript(
+            "chrome://internaluserscripts/content/bundled-scripts/compressionstream-polyfill.user.js",
+            contentWin,
+          );
+          if (contentWin.__internalUserscriptsCompressionStreamPolyfill) {
+            logPolyfill("CompressionStream", "bundled");
+          }
+        } catch (e) {}
 
     try {
       Services.scriptloader.loadSubScript(
